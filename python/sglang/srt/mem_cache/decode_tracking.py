@@ -79,6 +79,29 @@ def decode_tracking_needs_sync(batch: ScheduleBatch, *, max_span: int | None) ->
     return max_span is None or 2 * max_span > interval
 
 
+def _claim_eager_write(batch: ScheduleBatch, req: Req) -> bool:
+    """Reserve the other slot before an overlapping result can reuse its old key."""
+    kv = req.kv
+    previous = kv.mamba_prev_track_seqlen
+    if previous is None:
+        return True
+
+    # A prompt cap can leave only the older checkpoint usable. Keep it unless
+    # window retirement needs the new checkpoint to release earlier rows.
+    latest = kv.mamba_last_track_seqlen
+    if (
+        latest is not None
+        and previous <= req.owned_kv_len() < latest
+        and not batch.tree_cache.window_slots()
+    ):
+        return False
+
+    # Even a verify whose accepted length is still unknown can overwrite
+    # this slot before finish or session trimming reads the previous depth.
+    _storage(batch).advance(req, tracking=TrackingAdvance(forget_previous=True))
+    return True
+
+
 def prepare_decode_tracking(batch: ScheduleBatch) -> None:
     """Bind this decode's device writes and freeze the host evidence for completion."""
     config = get_exec().mamba
@@ -88,12 +111,16 @@ def prepare_decode_tracking(batch: ScheduleBatch) -> None:
     interval = mamba_track_grid(batch.tree_cache.page_size)
     remainders = batch.seq_lens_cpu % interval
     mask = remainders == 0
-    if batch.has_bidir_reqs and mask.any():
-        for i, req in enumerate(batch.reqs):
-            if req.bidir_prefix_len >= 0:
+    lazy = config.enable_mamba_extra_buffer_lazy
+    if (batch.has_bidir_reqs or not lazy) and mask.any():
+        for i, (req, at_boundary) in enumerate(zip(batch.reqs, mask.tolist())):
+            if not at_boundary:
+                continue
+            if batch.has_bidir_reqs and req.bidir_prefix_len >= 0:
+                mask[i] = False
+            elif not lazy and not _claim_eager_write(batch, req):
                 mask[i] = False
 
-    lazy = config.enable_mamba_extra_buffer_lazy
     if batch.reqs:
         if lazy:
             mask = _reserve_boundary_slots(batch, mask)
@@ -197,8 +224,8 @@ def prepare_verify_tracking(batch: ScheduleBatch, *, max_span: int | None) -> No
     config = get_exec().mamba
     if not config.enable_mamba_extra_buffer or not _pool_tracks_decode_state(batch):
         return
+    interval = mamba_track_grid(batch.tree_cache.page_size)
     if config.enable_mamba_extra_buffer_lazy:
-        interval = mamba_track_grid(batch.tree_cache.page_size)
         batch.decode_tracking = plan_verify_tracking(batch, interval, max_span)
         return
 
@@ -206,6 +233,10 @@ def prepare_verify_tracking(batch: ScheduleBatch, *, max_span: int | None) -> No
     for req in batch.reqs:
         position = req.kv.mamba_next_track_idx
         if position is None or (batch.has_bidir_reqs and req.bidir_prefix_len >= 0):
+            position = -1
+        elif verify_can_cross_boundary(
+            req, interval, max_span
+        ) and not _claim_eager_write(batch, req):
             position = -1
         positions.append(position)
     batch.decode_tracking = DecodeTracking(tuple(positions))
@@ -339,7 +370,7 @@ def _publish_checkpoint(
         tracking=TrackingAdvance(
             boundary=boundary,
             last_position=position,
-            preserve_previous=True,
+            preserve_previous=position != req.kv.mamba_last_track_idx,
             next_position=batch.req_to_token_pool.get_mamba_ping_pong_other_idx(
                 position
             ),
